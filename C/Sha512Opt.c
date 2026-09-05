@@ -6,7 +6,7 @@
 #include "CpuArch.h"
 
 // #define Z7_USE_HW_SHA_STUB // for debug
-#ifdef MY_CPU_X86_OR_AMD64
+#if defined(MY_CPU_X86_OR_AMD64) && !defined(Z7_DISABLE_SHA512_HW)
   #if defined(__INTEL_COMPILER) && (__INTEL_COMPILER >= 2400) && (__INTEL_COMPILER <= 9900) // fix it
       #define USE_HW_SHA
   #elif defined(Z7_LLVM_CLANG_VERSION)  && (Z7_LLVM_CLANG_VERSION  >= 170001) \

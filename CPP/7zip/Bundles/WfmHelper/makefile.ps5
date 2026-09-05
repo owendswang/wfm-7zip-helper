@@ -1,0 +1,43 @@
+PROG := wfm-7zip-helper.elf
+BUILD_DIR := _o_ps5
+SOURCES := Main.cpp WfmProtocol.cpp
+OBJECTS := $(SOURCES:%.cpp=$(BUILD_DIR)/%.o)
+include EngineObjects.mk
+OBJECTS += $(ENGINE_OBJECTS)
+
+ifndef PS5_PAYLOAD_SDK
+$(error PS5_PAYLOAD_SDK is undefined)
+endif
+
+include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+
+CPPFLAGS := -I. -DWFM_PLATFORM_PS5=1 -DZ7_EXTRACT_ONLY=1 -DZ7_DISABLE_VAES=1 -DZ7_USE_VAES_HW_STUB=1 -DZ7_DISABLE_SHA512_HW=1 -DZ7_USE_HW_SHA_STUB=1
+CFLAGS := -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections
+CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti
+ENGINE_CXXFLAGS := $(CFLAGS) -fno-rtti
+LDLIBS := -lSceNotification -lpthread
+
+.PHONY: all clean deploy
+
+all: $(PROG)
+
+$(PROG): $(OBJECTS)
+	$(CXX) -Wl,--gc-sections -o $@ $^ $(LDLIBS)
+
+$(BUILD_DIR)/%.o: %.cpp WfmProtocol.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/engine/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/engine/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf $(BUILD_DIR) $(PROG)
+
+deploy: $(PROG)
+	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<

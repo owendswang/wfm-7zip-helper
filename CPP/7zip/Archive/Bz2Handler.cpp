@@ -20,11 +20,15 @@ using namespace NWindows;
 namespace NArchive {
 namespace NBz2 {
 
+#ifdef Z7_EXTRACT_ONLY
+Z7_CLASS_IMP_CHandler_IInArchive_1(IArchiveOpenSeq)
+#else
 Z7_CLASS_IMP_CHandler_IInArchive_3(
   IArchiveOpenSeq,
   IOutArchive,
   ISetProperties
 )
+#endif
   CMyComPtr<IInStream> _stream;
   CMyComPtr<ISequentialInStream> _seqStream;
   
@@ -43,7 +47,11 @@ Z7_CLASS_IMP_CHandler_IInArchive_3(
   UInt64 _numStreams;
   UInt64 _numBlocks;
 
+#ifdef Z7_EXTRACT_ONLY
+  CCommonMethodProps _props;
+#else
   CSingleMethodProps _props;
+#endif
 };
 
 static const Byte kProps[] =
@@ -329,6 +337,8 @@ static HRESULT ReportArcProps(IArchiveUpdateCallbackArcProp *reportArcProp,
 }
 */
 
+#ifndef Z7_EXTRACT_ONLY
+
 static HRESULT UpdateArchive(
     UInt64 unpackSize,
     ISequentialOutStream *outStream,
@@ -468,6 +478,8 @@ Z7_COM7F_IMF(CHandler::SetProperties(const wchar_t * const *names, const PROPVAR
 {
   return _props.SetProperties(names, values, numProps);
 }
+
+#endif // Z7_EXTRACT_ONLY
 
 static const Byte k_Signature[] = { 'B', 'Z', 'h' };
 

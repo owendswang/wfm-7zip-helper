@@ -1,0 +1,37 @@
+PROG := wfm-7zip-helper-linux
+BUILD_DIR := _o_linux
+SOURCES := Main.cpp WfmProtocol.cpp
+OBJECTS := $(SOURCES:%.cpp=$(BUILD_DIR)/%.o)
+include EngineObjects.mk
+OBJECTS += $(ENGINE_OBJECTS)
+
+CC ?= cc
+CXX ?= c++
+CPPFLAGS := -I. -DZ7_EXTRACT_ONLY=1
+CFLAGS := -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread
+CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti
+ENGINE_CXXFLAGS := $(CFLAGS) -fno-rtti
+LDFLAGS := -pthread -Wl,--gc-sections
+LDLIBS :=
+
+.PHONY: all clean
+
+all: $(PROG)
+
+$(PROG): $(OBJECTS)
+	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD_DIR)/%.o: %.cpp WfmProtocol.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/engine/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CPPFLAGS) $(ENGINE_CXXFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/engine/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
+
+clean:
+	rm -rf $(BUILD_DIR) $(PROG)

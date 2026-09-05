@@ -446,11 +446,15 @@ HRESULT CItem::WriteFooter(ISequentialOutStream *stream)
   return WriteStream(stream, buf, 8);
 }
 
+#ifdef Z7_EXTRACT_ONLY
+Z7_CLASS_IMP_CHandler_IInArchive_1(IArchiveOpenSeq)
+#else
 Z7_CLASS_IMP_CHandler_IInArchive_3(
   IArchiveOpenSeq,
   IOutArchive,
   ISetProperties
 )
+#endif
   CItem _item;
 
   bool _isArc;
@@ -470,8 +474,10 @@ Z7_CLASS_IMP_CHandler_IInArchive_3(
   CMyComPtr<IInStream> _stream;
   CMyComPtr2<ICompressCoder, NDecoder::CCOMCoder> _decoder;
 
+#ifndef Z7_EXTRACT_ONLY
   CSingleMethodProps _props;
   CHandlerTimeOptions _timeOptions;
+#endif
 
 public:
   CHandler():
@@ -858,6 +864,8 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   COM_TRY_END
 }
 
+#ifndef Z7_EXTRACT_ONLY
+
 static const Byte kHostOS =
   #ifdef _WIN32
   NHostOS::kFAT;
@@ -1184,6 +1192,8 @@ Z7_COM7F_IMF(CHandler::SetProperties(const wchar_t * const *names, const PROPVAR
   }
   return S_OK;
 }
+
+#endif // Z7_EXTRACT_ONLY
 
 static const Byte k_Signature[] = { kSignature_0, kSignature_1, kSignature_2 };
 

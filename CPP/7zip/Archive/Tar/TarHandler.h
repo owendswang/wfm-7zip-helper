@@ -14,12 +14,20 @@
 namespace NArchive {
 namespace NTar {
 
+#ifdef Z7_EXTRACT_ONLY
+Z7_CLASS_IMP_CHandler_IInArchive_3(
+    IArchiveOpenSeq
+  , IInArchiveGetStream
+  , ISetProperties
+)
+#else
 Z7_CLASS_IMP_CHandler_IInArchive_4(
     IArchiveOpenSeq
   , IInArchiveGetStream
   , ISetProperties
   , IOutArchive
 )
+#endif
 public:
   CObjectVector<CItemEx> _items;
   CMyComPtr<IInStream> _stream;
