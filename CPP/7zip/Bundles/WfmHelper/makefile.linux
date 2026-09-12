@@ -7,8 +7,9 @@ OBJECTS += $(ENGINE_OBJECTS)
 
 CC ?= cc
 CXX ?= c++
+STRIP ?= strip
 CPPFLAGS := -I. -DZ7_EXTRACT_ONLY=1
-CFLAGS := -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread
+CFLAGS := -Os -Wall -Wextra -Werror -ffunction-sections -fdata-sections -pthread
 CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti
 ENGINE_CXXFLAGS := $(CFLAGS) -fno-rtti
 LDFLAGS := -pthread -Wl,--gc-sections
@@ -20,6 +21,7 @@ all: $(PROG)
 
 $(PROG): $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+	$(STRIP) $@
 
 $(BUILD_DIR)/%.o: %.cpp WfmProtocol.h
 	@mkdir -p $(dir $@)
