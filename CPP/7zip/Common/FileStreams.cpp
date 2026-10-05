@@ -1,6 +1,9 @@
 // FileStreams.cpp
 
 #include "StdAfx.h"
+#ifdef WFM_PERF
+#include "../Bundles/WfmHelper/WfmPerf.h"
+#endif
 
 // #include <stdio.h>
 
@@ -208,7 +211,16 @@ Z7_COM7F_IMF(CInFileStream::Read(void *data, UInt32 size, UInt32 *processedSize)
   
   if (processedSize)
     *processedSize = 0;
+  #ifdef WFM_PERF
+  const uint64_t readStart = WfmPerfCurrent() ? WfmPerfNow() : 0;
+  #endif
   const ssize_t res = File.read_part(data, (size_t)size);
+  #ifdef WFM_PERF
+  const int readErrno = errno;
+  if (readStart) WfmPerfRecordRead(res > 0 ? (uint64_t)res : 0,
+      WfmPerfNow() - readStart);
+  errno = readErrno;
+  #endif
   if (res != -1)
   {
     if (processedSize)

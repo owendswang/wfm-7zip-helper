@@ -1,5 +1,6 @@
 PROG := wfm-7zip-helper.elf
-BUILD_DIR := _o_ps5
+PS5_DEBUG := $(if $(filter debug,$(MAKECMDGOALS)),1,0)
+BUILD_DIR := _o_ps5/$(if $(filter debug,$(MAKECMDGOALS)),debug,release)
 SOURCES := Main.cpp WfmProtocol.cpp
 OBJECTS := $(SOURCES:%.cpp=$(BUILD_DIR)/%.o)
 include EngineObjects.mk
@@ -12,18 +13,25 @@ endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 STRIP ?= $(PS5_PAYLOAD_SDK)/bin/prospero-strip
-CPPFLAGS := -I. -DWFM_PLATFORM_PS5=1 -DZ7_EXTRACT_ONLY=1 -DZ7_DISABLE_VAES=1 -DZ7_USE_VAES_HW_STUB=1 -DZ7_DISABLE_SHA512_HW=1 -DZ7_USE_HW_SHA_STUB=1
+CPPFLAGS := -I. -DWFM_PLATFORM_PS5=1 -DWFM_DEBUG=$(PS5_DEBUG) -DWFM_PERF=1 -DWFM_RAR_LARGE_OUTPUT=1 -DZ7_EXTRACT_ONLY=1 -DZ7_DISABLE_VAES=1 -DZ7_USE_VAES_HW_STUB=1 -DZ7_DISABLE_SHA512_HW=1 -DZ7_USE_HW_SHA_STUB=1
 CFLAGS := -Oz -Wall -Wextra -Werror -ffunction-sections -fdata-sections
 CXXFLAGS := $(CFLAGS) -fno-exceptions -fno-rtti
 ENGINE_CXXFLAGS := $(CFLAGS) -fno-rtti
 LDLIBS := -lSceNotification -lpthread
 
-.PHONY: all clean deploy
+.PHONY: all debug clean deploy force-link
 
 all: $(PROG)
 
-$(PROG): $(OBJECTS)
-	$(CXX) -Wl,--gc-sections -o $@ $^ $(LDLIBS)
+debug: all
+
+$(BUILD_DIR)/engine/WfmEngine.o $(BUILD_DIR)/engine/WfmPerf.o $(BUILD_DIR)/engine/FileStreams.o: WfmPerf.h
+$(BUILD_DIR)/engine/WfmEngine.o $(BUILD_DIR)/engine/WfmReadAhead.o: WfmReadAhead.h
+$(BUILD_DIR)/engine/WfmReadAhead.o: WfmPerf.h
+$(OBJECTS): makefile.ps5
+
+$(PROG): $(OBJECTS) force-link
+	$(CXX) -Wl,--gc-sections -o $@ $(filter %.o,$^) $(LDLIBS)
 	$(STRIP) $@
 
 $(BUILD_DIR)/%.o: %.cpp WfmProtocol.h
@@ -39,7 +47,7 @@ $(BUILD_DIR)/engine/%.o: %.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 clean:
-	rm -rf $(BUILD_DIR) $(PROG)
+	rm -rf _o_ps5 $(PROG)
 
 deploy: $(PROG)
 	$(PS5_DEPLOY) -h $(PS5_HOST) -p $(PS5_PORT) $<

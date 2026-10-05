@@ -1,5 +1,48 @@
 # WFM 7-Zip helper
 
+## Performance print logs
+
+PS5 release builds (`make` / `make ps5`) omit performance and informational
+print logs. Use `make debug` to enable them; Linux builds always retain them
+for PC debugging. Runtime error messages remain enabled in release builds.
+Prefetch and buffered output are identical in both PS5 modes.
+
+Debug builds print `[wfm-perf]` lines to stdout, flushed immediately so an
+elfldr/netcat connection can capture them. Logs start at each archive open,
+then sample at most once per two seconds when input reads or decoder progress
+callbacks run. A final sample is printed after streams have been cleaned up,
+including on cancel/error; the following request result is `0` on success.
+Sample IDs distinguish concurrent archive calls. Passwords are never logged.
+
+Rates use **MiB/s**. `out_avg` is successful output bytes divided by extraction
+wall time; `out_recent` and `in_recent` use the latest sample interval.
+`read_call_rate` and `write_call_rate` divide interval bytes by time spent inside
+file I/O calls only: they are not end-to-end throughput or physical-media
+benchmarks. The exact totals are `in_bytes` and `out_bytes`.
+
+`read_ms`, `write_ms`, `writer_wait_ms`, and `copy_ms` are cumulative times.
+`recent_read`, `recent_writer_wait`, and `recent_copy` divide those counter
+deltas by interval wall time. Writer wait measures producer backpressure and
+final draining; copy measures copying into helper-owned output buffers.
+`prefetch_wait_ms` measures waits for the input reader; `input_copy_ms` and
+`input_copied` measure copying prefetched input into decoder-owned buffers.
+These times overlap across threads and must not be added as exclusive stages.
+They do not separately measure AES, checksum, or pure decoder computation.
+
+CPU percentages are cumulative: `extract_thread_cpu` covers the caller thread;
+`write_call_cpu` covers CPU time inside buffered file-write calls (not the
+entire writer thread); `process_cpu` includes all helper tasks. CPU clock
+availability and the selected global AES-CBC function are logged at
+extraction start. AES dispatch reports the
+available implementation, not whether a particular archive uses encryption.
+Input I/O hooks are guarded by `WFM_PERF` and affect only helper builds.
+Read counters cover instrumented caller-thread reads and the helper's prefetch
+worker after archive opening/inspection. They include speculative bytes that
+can be discarded on a seek, so `in_bytes` can exceed the archive size.
+Other decoder threads and direct container staging reads are not covered.
+Write metrics count accepted `write()`
+bytes; they do not establish persistence on physical media.
+
 `wfm-7zip-helper.elf` is a separate, long-running PS5 payload used by
 ps5-web-file-mgr for archive extraction.
 
@@ -119,6 +162,30 @@ batch rollback. Cancellation or failure removes only the current unfinished
 temporary file; previously completed files and directories remain, matching
 the existing sequential paste behavior.
 
+Regular files with a known size of at least 32 MiB use two owned 4 MiB output
+buffers and a dedicated writer thread. Decoding can continue while one buffer
+is written; a full queue makes the decoder wait, so memory use stays bounded.
+The threshold applies to each member's unpacked size, not the compressed
+archive or volume size; unknown sizes use the ordinary direct-write path.
+Before renaming a successful member, the helper drains the queue and joins the
+writer, including any final partial buffer, and checks for write errors. On
+cancellation or failure it discards queued data, joins any in-flight write and
+removes the temporary file. If the writer cannot start, output falls back to
+synchronous buffering; if the buffer cannot be allocated, it writes directly.
+
+Input streams preserve native size/property interfaces and use a separate
+reader with two owned 2 MiB buffers. Prefetch starts lazily on reads of at least
+1 MiB during extraction, avoiding speculative reads for small members and
+metadata. Seek stops and joins the worker, rewinds to the consumed logical
+position, then performs the requested seek. Startup failure falls back to
+ordinary synchronous reads. Extra memory is bounded to 4 MiB per input stream.
+
+Helper builds define `WFM_RAR_LARGE_OUTPUT`: RAR5's output quantum is 4 MiB
+instead of 256 KiB, still capped by the dictionary-window boundary. This reduces
+output callback/write-call overhead while preserving independent buffered
+writing. The helper copies decoder output into owned buffers; it does not make
+RAR5 decoding itself multithreaded.
+
 File and explicit directory modification times supplied by the archive handler
 are restored after successful output publication. Every extracted regular file
 and every member directory is explicitly changed
@@ -173,9 +240,34 @@ make ps5
 make linux
 ```
 
+`make debug` builds the PS5 payload with diagnostic prints enabled (and the
+unchanged Linux debug binary). It still writes `wfm-7zip-helper.elf`. PS5 debug
+and release objects are cached separately; switching back with `make ps5`
+selects the release objects without needing `make clean`.
+
 The PS5 build uses `$PS5_PAYLOAD_SDK/toolchain/prospero.mk`. The Linux daemon
 uses `/tmp/wfm-7zip-helper.sock`; the PS5 daemon uses the required
 `/system_tmp/wfm-7zip-helper.sock`.
+
+Linux output-stream regression checks use AddressSanitizer and
+UndefinedBehaviorSanitizer and cover full and partial buffers, short writes,
+`EINTR`, worker-start failure, cancellation, `ENOSPC` and zero-byte writes.
+They also cover the exact size threshold, either output-buffer allocation
+failing, a slow writer under repeated backpressure, and `ENOSPC` after a
+successful initial write:
+
+```sh
+make -C CPP/7zip/Bundles/WfmHelper -f makefile.linux test-output
+```
+
+`test-input` checks prefetch bytes, short reads, EOF/error restart, relative and
+end seeks, small-read threshold, worker-start fallback and in-flight shutdown.
+`test-input-release` runs the same checks with diagnostic printing disabled,
+including automatic prefetch activation during extraction.
+On systems where LeakSanitizer cannot inspect processes, run these targets
+with `ASAN_OPTIONS=detect_leaks=0` (address/undefined checks remain enabled).
+`_o_linux/EngineExtractTest` is a native registered-handler integration harness:
+pass an archive, an existing destination directory, and optionally a password.
 
 Deployment defaults to elfldr port 9021:
 

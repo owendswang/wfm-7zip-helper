@@ -1,3 +1,5 @@
+# Helper build outputs copied to the repository root.
 /wfm-7zip-helper.elf
 /wfm-7zip-helper-linux
-CPP/7zip/Bundles/Alone2/_o/
+# Standalone 7-Zip build output.
+/CPP/7zip/Bundles/Alone2/_o/

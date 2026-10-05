@@ -2,9 +2,13 @@ WFM_BUNDLE := CPP/7zip/Bundles/WfmHelper
 PS5_BIN := wfm-7zip-helper.elf
 LINUX_BIN := wfm-7zip-helper-linux
 
-.PHONY: all ps5 linux clean
+.PHONY: all debug ps5 linux clean
 
 all: ps5 linux
+
+debug: linux
+	$(MAKE) -C $(WFM_BUNDLE) -f makefile.ps5 debug
+	cp $(WFM_BUNDLE)/$(PS5_BIN) $(PS5_BIN)
 
 ps5:
 	$(MAKE) -C $(WFM_BUNDLE) -f makefile.ps5

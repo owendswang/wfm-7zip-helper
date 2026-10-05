@@ -1,9 +1,13 @@
 #include "WfmEngine.h"
+#include "WfmPerf.h"
+#include "WfmReadAhead.h"
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
@@ -274,6 +278,38 @@ public:
   int Get() const { return _fd; }
 };
 
+static const size_t kWfmWriteBufferSize = (size_t)1 << 22;
+static const UInt64 kWfmBufferedFileSize = (UInt64)32 << 20;
+
+static bool WfmUseOutputPipeline(bool sizeDefined, UInt64 size)
+{ return sizeDefined && size >= kWfmBufferedFileSize; }
+
+static int WriteAll(int fd, const Byte *data, size_t size,
+    WfmPerfStats *perf)
+{
+  size_t offset = 0;
+  while (offset < size)
+  {
+    const uint64_t start = perf ? WfmPerfNow() : 0;
+    const uint64_t cpuStart = perf ? WfmPerfThreadCpu() : 0;
+    const ssize_t written = write(fd, data + offset, size - offset);
+    const int writeErrno = errno;
+    if (perf)
+    {
+      perf->writeNs.fetch_add(WfmPerfNow() - start);
+      const uint64_t cpu = WfmPerfThreadCpu();
+      if (cpuStart && cpu >= cpuStart) perf->writerCpuNs.fetch_add(cpu - cpuStart);
+      if (written > 0) perf->writeBytes.fetch_add((uint64_t)written);
+      perf->writeCalls.fetch_add(1);
+    }
+    errno = writeErrno;
+    if (written < 0 && errno == EINTR) continue;
+    if (written <= 0) return written < 0 ? errno : EIO;
+    offset += (size_t)written;
+  }
+  return 0;
+}
+
 class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
 {
   Z7_COM_UNKNOWN_IMP_1(ISequentialOutStream)
@@ -284,26 +320,70 @@ class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
   char _finalName[256];
   bool _committed;
   bool _noSpace;
+  bool _writeError;
+  // The producer fills _buffer while the worker owns _writeBuffer.
+  Byte *_buffer;
+  Byte *_writeBuffer;
+  size_t _bufferSize;
+  size_t _pendingSize;
+  bool _pending;
+  bool _writing;
+  bool _stop;
+  bool _async;
+  pthread_t _writer;
+  pthread_mutex_t _writeMutex;
+  pthread_cond_t _writeCond;
   bool _hasMTime;
   CFiTime _mTime;
   const WfmEngineCallbacks *_callbacks;
+  WfmPerfStats *_perf;
 public:
   WfmOutStream(int fd, int parentFd, const char *tempName,
-      const char *finalName, const WfmEngineCallbacks *callbacks):
+      const char *finalName, const WfmEngineCallbacks *callbacks,
+      bool buffered):
       _fd(fd), _parentFd(parentFd), _committed(false),
-      _noSpace(false), _hasMTime(false), _callbacks(callbacks)
+      _noSpace(false), _writeError(false),
+      _buffer(buffered ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
+      _writeBuffer(_buffer ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
+      _bufferSize(0), _pendingSize(0), _pending(false), _writing(false),
+      _stop(false), _async(false), _hasMTime(false), _callbacks(callbacks),
+      _perf(WfmPerfCurrent())
   {
     snprintf(_tempName, sizeof(_tempName), "%s", tempName);
     snprintf(_finalName, sizeof(_finalName), "%s", finalName);
+    if (_writeBuffer)
+    {
+      if (pthread_mutex_init(&_writeMutex, NULL) == 0)
+      {
+        if (pthread_cond_init(&_writeCond, NULL) == 0)
+        {
+          _async = pthread_create(&_writer, NULL, WriterMain, this) == 0;
+          if (!_async) pthread_cond_destroy(&_writeCond);
+        }
+        if (!_async) pthread_mutex_destroy(&_writeMutex);
+      }
+      if (!_async)
+      {
+        free(_writeBuffer);
+        _writeBuffer = NULL;
+      }
+    }
   }
   ~WfmOutStream()
   {
+    if (_async) StopWriter(false);
+    free(_writeBuffer);
+    free(_buffer);
     if (_fd >= 0) close(_fd);
     if (!_committed && _parentFd >= 0) unlinkat(_parentFd, _tempName, 0);
     if (_parentFd >= 0) close(_parentFd);
   }
   bool Commit()
   {
+    // All accepted bytes must finish writing before publishing this member.
+    bool flushed = Flush();
+    if (_async && !StopWriter(flushed)) flushed = false;
+    if (!flushed || _writeError) return false;
     if (_fd >= 0)
     {
       if (fchmod(_fd, 0777) != 0) return false;
@@ -326,11 +406,109 @@ public:
   }
   void SetMTime(const FILETIME &value)
     { _hasMTime = FILETIME_To_timespec(value, _mTime); }
-  bool NoSpace() const { return _noSpace; }
+  bool NoSpace()
+  {
+    if (_async) pthread_mutex_lock(&_writeMutex);
+    const bool result = _noSpace;
+    if (_async) pthread_mutex_unlock(&_writeMutex);
+    return result;
+  }
+private:
+  static void *WriterMain(void *context)
+  {
+    WfmOutStream *self = (WfmOutStream *)context;
+    self->RunWriter();
+    return NULL;
+  }
+  void RunWriter()
+  {
+    pthread_mutex_lock(&_writeMutex);
+    for (;;)
+    {
+      while (!_pending && !_stop)
+        pthread_cond_wait(&_writeCond, &_writeMutex);
+      if (_stop && !_pending) break;
+      const Byte *data = _writeBuffer;
+      const size_t size = _pendingSize;
+      _pending = false;
+      _writing = true;
+      pthread_mutex_unlock(&_writeMutex);
+      const int error = WriteAll(_fd, data, size, _perf);
+      pthread_mutex_lock(&_writeMutex);
+      _writing = false;
+      if (error)
+      {
+        _writeError = true;
+        if (error == ENOSPC || error == EDQUOT) _noSpace = true;
+      }
+      pthread_cond_broadcast(&_writeCond);
+    }
+    pthread_mutex_unlock(&_writeMutex);
+  }
+  bool StopWriter(bool drain)
+  {
+    pthread_mutex_lock(&_writeMutex);
+    if (!drain) _pending = false;
+    const uint64_t waitStart = _perf ? WfmPerfNow() : 0;
+    while (_writing || (drain && _pending))
+      pthread_cond_wait(&_writeCond, &_writeMutex);
+    if (_perf) _perf->waitNs.fetch_add(WfmPerfNow() - waitStart);
+    const bool result = !_writeError;
+    _stop = true;
+    pthread_cond_signal(&_writeCond);
+    pthread_mutex_unlock(&_writeMutex);
+    pthread_join(_writer, NULL);
+    pthread_cond_destroy(&_writeCond);
+    pthread_mutex_destroy(&_writeMutex);
+    _async = false;
+    return result;
+  }
+  bool HasWriteError()
+  {
+    if (_async) pthread_mutex_lock(&_writeMutex);
+    const bool result = _writeError;
+    if (_async) pthread_mutex_unlock(&_writeMutex);
+    return result;
+  }
+  bool Flush()
+  {
+    if (_bufferSize == 0) return true;
+    if (_async)
+    {
+      pthread_mutex_lock(&_writeMutex);
+      const uint64_t waitStart = _perf ? WfmPerfNow() : 0;
+      while (_pending || _writing)
+        pthread_cond_wait(&_writeCond, &_writeMutex);
+      if (_perf) _perf->waitNs.fetch_add(WfmPerfNow() - waitStart);
+      if (_writeError)
+      {
+        pthread_mutex_unlock(&_writeMutex);
+        return false;
+      }
+      Byte *next = _writeBuffer;
+      _writeBuffer = _buffer;
+      _buffer = next;
+      _pendingSize = _bufferSize;
+      _bufferSize = 0;
+      _pending = true;
+      pthread_cond_signal(&_writeCond);
+      pthread_mutex_unlock(&_writeMutex);
+      return true;
+    }
+    const int error = WriteAll(_fd, _buffer, _bufferSize, _perf);
+    if (error)
+    {
+      _writeError = true;
+      if (error == ENOSPC || error == EDQUOT) _noSpace = true;
+      return false;
+    }
+    _bufferSize = 0;
+    return true;
+  }
 };
 
 static WfmOutStream *CreateOutputStreamAt(int rootFd, const AString &member,
-    bool overwrite, const WfmEngineCallbacks *callbacks,
+    bool overwrite, bool buffered, const WfmEngineCallbacks *callbacks,
     bool *conflict, bool *unsafe)
 {
   static volatile unsigned long counter;
@@ -366,7 +544,7 @@ static WfmOutStream *CreateOutputStreamAt(int rootFd, const AString &member,
     close(parent);
     return NULL;
   }
-  return new WfmOutStream(fd, parent, temp, name, callbacks);
+  return new WfmOutStream(fd, parent, temp, name, callbacks, buffered);
 }
 
 Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
@@ -375,7 +553,42 @@ Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
   ssize_t written;
   if (processedSize) *processedSize = 0;
   if (IsCanceled(_callbacks)) return E_ABORT;
-  do written = write(_fd, data, size); while (written < 0 && errno == EINTR);
+  if (HasWriteError()) return E_FAIL;
+  if (_buffer)
+  {
+    const Byte *bytes = (const Byte *)data;
+    UInt32 accepted = 0;
+    while (accepted < size)
+    {
+      if (_bufferSize == kWfmWriteBufferSize && !Flush()) return E_FAIL;
+      size_t count = kWfmWriteBufferSize - _bufferSize;
+      if (count > size - accepted) count = size - accepted;
+      const uint64_t copyStart = _perf ? WfmPerfNow() : 0;
+      memcpy(_buffer + _bufferSize, bytes + accepted, count);
+      if (_perf)
+      {
+        _perf->copyNs.fetch_add(WfmPerfNow() - copyStart);
+        _perf->copyBytes.fetch_add(count);
+      }
+      _bufferSize += count;
+      accepted += (UInt32)count;
+    }
+    if (processedSize) *processedSize = accepted;
+    return S_OK;
+  }
+  do
+  {
+    const uint64_t start = _perf ? WfmPerfNow() : 0;
+    written = write(_fd, data, size);
+    const int writeErrno = errno;
+    if (_perf)
+    {
+      _perf->writeNs.fetch_add(WfmPerfNow() - start);
+      if (written > 0) _perf->writeBytes.fetch_add((uint64_t)written);
+      _perf->writeCalls.fetch_add(1);
+    }
+    errno = writeErrno;
+  } while (written < 0 && errno == EINTR);
   if (written < 0)
   {
     if (errno == ENOSPC || errno == EDQUOT) _noSpace = true;
@@ -436,7 +649,8 @@ Z7_COM7F_IMF(WfmOpenCallback::GetStream(const wchar_t *name,
     MissingVolume = nameUtf8;
     return S_FALSE;
   }
-  *inStream = stream.Detach();
+  CMyComPtr<IInStream> prefetched = new WfmReadAheadStream(stream);
+  *inStream = prefetched.Detach();
   return S_OK;
 }
 Z7_COM7F_IMF(WfmOpenCallback::CryptoGetTextPassword(BSTR *password))
@@ -606,6 +820,7 @@ Z7_COM7F_IMF(WfmExtractCallback::SetTotal(UInt64 total))
 
 Z7_COM7F_IMF(WfmExtractCallback::SetCompleted(const UInt64 *value))
 {
+  if (WfmPerfStats *perf = WfmPerfCurrent()) perf->Report();
   if (IsCanceled(_callbacks)) return E_ABORT;
   if (value)
   {
@@ -681,7 +896,9 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
   }
   bool unsafe = false;
   WfmOutStream *streamSpec = CreateOutputStreamAt(_rootFd, normalized,
-      _overwrite, _callbacks, &OverwriteRequired, &unsafe);
+      _overwrite, WfmUseOutputPipeline(sizeProp.vt == VT_UI8,
+      sizeProp.vt == VT_UI8 ? sizeProp.uhVal.QuadPart : 0), _callbacks,
+      &OverwriteRequired, &unsafe);
   if (!streamSpec)
   {
     if (unsafe) return S_OK;
@@ -702,13 +919,13 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
 Z7_COM7F_IMF(WfmExtractCallback::PrepareOperation(Int32)) { return S_OK; }
 Z7_COM7F_IMF(WfmExtractCallback::SetOperationResult(Int32 result))
 {
-  if (_streamSpec && _streamSpec->NoSpace()) NoSpace = true;
   if (result == NArchive::NExtract::NOperationResult::kOK && _streamSpec)
   {
     if (!_streamSpec->Commit()) IoError = true;
   }
   else if (result != NArchive::NExtract::NOperationResult::kOK)
     OperationResult = result;
+  if (_streamSpec && _streamSpec->NoSpace()) NoSpace = true;
   _stream.Release();
   _streamSpec = NULL;
   return (IoError || OverwriteRequired) ? E_ABORT : S_OK;
@@ -800,6 +1017,7 @@ static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
     CInFileStream *fileSpec = new CInFileStream;
     CMyComPtr<IInStream> file = fileSpec;
     if (!fileSpec->Open(us2fs(source))) return E_FAIL;
+    file = new WfmReadAheadStream(file);
     const UInt64 scanSize = 1 << 23;
     openSpec->PasswordRequested = false;
     openSpec->MissingVolume.Empty();
@@ -822,6 +1040,7 @@ int WfmEngineExtract(const char *source, const char *destination,
     const WfmEngineCallbacks *callbacks,
     char *message, unsigned int messageSize)
 {
+  WfmPerfStats perf(source);
   try
   {
     const bool splitContainer = EndsWithNoCase(source, ".001");
@@ -949,6 +1168,7 @@ int WfmEngineExtract(const char *source, const char *destination,
       SetMessage(message, messageSize, conflicts.Ptr());
       return WFM_ENGINE_OVERWRITE_REQUIRED;
     }
+    perf.BeginExtract();
     result = archive->Extract(NULL, (UInt32)(Int32)-1, false, extractCallback);
     archive->Close();
     if (extractSpec->CurrentStreamNoSpace()) extractSpec->NoSpace = true;

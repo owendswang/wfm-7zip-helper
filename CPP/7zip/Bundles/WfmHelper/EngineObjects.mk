@@ -1,7 +1,7 @@
 # Decoder-only 7-Zip objects used by the WFM helper. Keep update, encoder,
 # benchmark, GUI, FileManager, Agent and SFX objects out of this list.
 ENGINE_CPP_OBJECT_NAMES := \
-  EngineGuids WfmEngine CRC CrcReg IntToString StringToInt MyString MyVector MyXml NewHandler \
+  EngineGuids WfmEngine WfmPerf WfmReadAhead CRC CrcReg IntToString StringToInt MyString MyVector MyXml NewHandler \
   Sha1Prepare Sha1Reg Sha256Prepare Sha256Reg StringConvert UTFConvert \
   Xxh64Reg XzCrc64Init XzCrc64Reg \
   MyWindows FileDir FileFind FileIO FileName PropVariant PropVariantConv PropVariantUtils System TimeUtils \

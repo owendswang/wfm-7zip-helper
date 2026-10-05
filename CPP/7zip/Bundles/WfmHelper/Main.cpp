@@ -186,8 +186,10 @@ static int StopPreviousProcesses(void)
 
   while ((pid = FindPreviousProcess()) > 0)
   {
+#if WFM_DEBUG
     fprintf(stderr, "stopping previous %s process %d\n",
         WFM_HELPER_PROCESS_NAME, (int)pid);
+#endif
     if (kill(pid, SIGKILL) != 0 && errno != ESRCH)
     {
       fprintf(stderr, "kill(%d) failed: %s\n", (int)pid, strerror(errno));
@@ -554,6 +556,12 @@ static void *ExtractWorker(void *argument)
     engineResult = WfmEngineExtract(work->sources[i], work->destinations[i],
         work->password ? work->password : "", work->overwrite != 0,
         &callbacks, message, sizeof(message));
+#if WFM_DEBUG
+    printf("[wfm-perf] request=%llu item=%u result=%d message=%s\n",
+        (unsigned long long)work->requestId, (unsigned)i,
+        engineResult, message);
+    fflush(stdout);
+#endif
     if (engineResult != WFM_ENGINE_OK) break;
     if (work->itemCount > 1 && work->totalPackSize)
       EngineSetProgress(work, 1, 1);
@@ -901,8 +909,10 @@ int main(void)
     return 1;
   }
 
+#if WFM_DEBUG
   printf("wfm-7zip-helper v%s listening on %s\n",
       WFM_HELPER_VERSION, WFM_HELPER_SOCKET);
+#endif
   NotifyStarted();
 
   while (!gStopping)

@@ -38,6 +38,11 @@ Their copyright and license notices remain in the corresponding source files.
 - Added guarded PS5 opt-outs for unavailable VAES and SHA-512 hardware
   intrinsic paths while retaining software fallback implementations.
 - No decoder algorithm was reimplemented by WFM.
+- Added guarded helper-only `WFM_RAR_LARGE_OUTPUT` to the RAR5 decoder to
+  increase its output quantum from 256 KiB to 4 MiB; dictionary boundaries and
+  the decoding algorithm are unchanged.
+- Added helper input prefetch/output buffering and per-task performance logs;
+  guarded `WFM_PERF` input-I/O instrumentation in `Common/FileStreams.cpp`.
 
 The helper does not include the 7-Zip GUI, FileManager, Agent, SFX, benchmark,
 archive update/create code, or encoders. `wfm-7zip-helper.elf` and
