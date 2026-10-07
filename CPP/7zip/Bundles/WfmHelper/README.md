@@ -54,7 +54,7 @@ ps5-web-file-mgr for archive extraction.
 3. The helper sets its process name to `wfm-7zip-helper`, terminates any older
    process with that exact name, and then acquires a single-instance lock.
 4. It listens only on `/system_tmp/wfm-7zip-helper.sock` and displays the
-   notification `WFM 7zip helper v0.1` after `bind()` and `listen()` succeed.
+   notification `WFM 7zip helper v26.03-2` after `bind()` and `listen()` succeed.
 5. If the fixed socket cannot be created or listened on, the helper exits with
    an error; it never selects an alternate path or network port.
 6. The helper remains running and accepts local IPC requests.
