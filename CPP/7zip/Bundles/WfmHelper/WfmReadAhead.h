@@ -3,7 +3,18 @@
 #include <pthread.h>
 #include "../../../Common/MyCom.h"
 #include "../../IStream.h"
-#include "WfmPerf.h"
+
+// Prefetch is activated only during extraction, not archive probing/listing.
+class WfmReadAheadScope
+{
+  bool _previous;
+  WfmReadAheadScope(const WfmReadAheadScope &);
+  WfmReadAheadScope &operator=(const WfmReadAheadScope &);
+public:
+  WfmReadAheadScope();
+  ~WfmReadAheadScope();
+  void BeginExtract();
+};
 
 class WfmReadAheadStream Z7_final:
   public IInStream, public IStreamGetSize, public IStreamGetProps,
@@ -27,7 +38,6 @@ class WfmReadAheadStream Z7_final:
   pthread_t _thread;
   pthread_mutex_t _mutex;
   pthread_cond_t _cond;
-  WfmPerfStats *_perf;
   static void *ReaderMain(void *arg);
   void RunReader();
   bool StartReader();
@@ -36,6 +46,5 @@ class WfmReadAheadStream Z7_final:
 public:
   explicit WfmReadAheadStream(IInStream *source);
   ~WfmReadAheadStream();
-  void EnablePrefetch(WfmPerfStats *perf = NULL) { _enabled = true; _perf = perf; }
 };
 #endif

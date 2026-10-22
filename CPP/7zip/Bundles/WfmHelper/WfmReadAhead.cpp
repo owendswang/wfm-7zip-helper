@@ -3,11 +3,17 @@
 #include <string.h>
 static const UInt32 kReadAheadSize = 1u << 21;
 static const UInt32 kMinPrefetchRead = 1u << 20;
+static thread_local bool g_extracting = false;
+
+WfmReadAheadScope::WfmReadAheadScope(): _previous(g_extracting)
+{ g_extracting = false; }
+WfmReadAheadScope::~WfmReadAheadScope() { g_extracting = _previous; }
+void WfmReadAheadScope::BeginExtract() { g_extracting = true; }
 
 WfmReadAheadStream::WfmReadAheadStream(IInStream *source): _source(source),
     _offset(0), _started(false), _stop(false), _done(false), _enabled(false),
     _disabled(false), _terminal(false), _readIndex(0), _fillIndex(0),
-    _position(0), _result(S_OK), _perf(NULL)
+    _position(0), _result(S_OK)
 {
   _buffers[0] = _buffers[1] = NULL;
   _sizes[0] = _sizes[1] = 0;
@@ -66,14 +72,7 @@ void WfmReadAheadStream::RunReader()
     const unsigned index = _fillIndex;
     pthread_mutex_unlock(&_mutex);
     UInt32 got = 0;
-    const uint64_t start = _perf ? WfmPerfNow() : 0;
     const HRESULT result = _source->Read(_buffers[index], kReadAheadSize, &got);
-    if (_perf)
-    {
-      _perf->readNs.fetch_add(WfmPerfNow() - start);
-      _perf->readBytes.fetch_add(got);
-      _perf->readCalls.fetch_add(1);
-    }
     pthread_mutex_lock(&_mutex);
     _sizes[index] = got;
     _ready[index] = got != 0;
@@ -88,11 +87,11 @@ Z7_COM7F_IMF(WfmReadAheadStream::Read(void *data, UInt32 size, UInt32 *processed
 {
   if (processedSize) *processedSize = 0;
   if (!size) return S_OK;
-  if (!_enabled && size >= kMinPrefetchRead)
-    if (WfmPerfStats *perf = WfmPerfCurrent()) EnablePrefetch(perf);
+  if (!_enabled && g_extracting && size >= kMinPrefetchRead)
+    _enabled = true;
   if (_terminal) return _result;
   // After a seek, small metadata/member reads should not start speculative I/O.
-  if (!_enabled || (_perf && !_started && size < kMinPrefetchRead) ||
+  if (!_enabled || (!_started && size < kMinPrefetchRead) ||
       (!_started && !StartReader()))
   {
     UInt32 got = 0;
@@ -102,9 +101,7 @@ Z7_COM7F_IMF(WfmReadAheadStream::Read(void *data, UInt32 size, UInt32 *processed
     return result;
   }
   pthread_mutex_lock(&_mutex);
-  const uint64_t waitStart = _perf ? WfmPerfNow() : 0;
   while (!_ready[_readIndex] && !_done) pthread_cond_wait(&_cond, &_mutex);
-  if (_perf) _perf->prefetchWaitNs.fetch_add(WfmPerfNow() - waitStart);
   if (!_ready[_readIndex])
   {
     const HRESULT result = _result;
@@ -115,13 +112,7 @@ Z7_COM7F_IMF(WfmReadAheadStream::Read(void *data, UInt32 size, UInt32 *processed
   }
   UInt32 got = _sizes[_readIndex] - _offset;
   if (got > size) got = size;
-  const uint64_t copyStart = _perf ? WfmPerfNow() : 0;
   memcpy(data, _buffers[_readIndex] + _offset, got);
-  if (_perf)
-  {
-    _perf->inputCopyNs.fetch_add(WfmPerfNow() - copyStart);
-    _perf->inputCopyBytes.fetch_add(got);
-  }
   _offset += got;
   _position += got;
   if (_offset == _sizes[_readIndex])
@@ -133,7 +124,6 @@ Z7_COM7F_IMF(WfmReadAheadStream::Read(void *data, UInt32 size, UInt32 *processed
   }
   pthread_mutex_unlock(&_mutex);
   if (processedSize) *processedSize = got;
-  if (_perf) _perf->Report();
   return S_OK;
 }
 Z7_COM7F_IMF(WfmReadAheadStream::Seek(Int64 offset, UInt32 origin, UInt64 *newPosition))

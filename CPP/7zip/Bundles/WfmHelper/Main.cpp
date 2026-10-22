@@ -15,6 +15,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef WFM_PLATFORM_PS5
@@ -26,7 +27,7 @@
 #include <sys/prctl.h>
 #endif
 
-#define WFM_HELPER_VERSION "26.03-2"
+#define WFM_HELPER_VERSION "26.04-0"
 #define WFM_HELPER_PROCESS_NAME "wfm-7zip-helper"
 
 #ifdef WFM_PLATFORM_PS5
@@ -69,6 +70,7 @@ struct ExtractWork
   uint64_t itemBaseDone;
   uint64_t totalPackSize;
   uint64_t itemPackSize;
+  uint64_t lastProgressNs;
   char *current;
   char *errorCode;
   char *errorMessage;
@@ -186,10 +188,6 @@ static int StopPreviousProcesses(void)
 
   while ((pid = FindPreviousProcess()) > 0)
   {
-#if WFM_DEBUG
-    fprintf(stderr, "stopping previous %s process %d\n",
-        WFM_HELPER_PROCESS_NAME, (int)pid);
-#endif
     if (kill(pid, SIGKILL) != 0 && errno != ESRCH)
     {
       fprintf(stderr, "kill(%d) failed: %s\n", (int)pid, strerror(errno));
@@ -444,6 +442,13 @@ static uint64_t ScaleProgress(uint64_t done, uint64_t total,
   return done * archiveSize / (total ? total : 1);
 }
 
+static uint64_t MonotonicNs()
+{
+  struct timespec value;
+  return clock_gettime(CLOCK_MONOTONIC, &value) == 0 ?
+      (uint64_t)value.tv_sec * 1000000000ULL + value.tv_nsec : 0;
+}
+
 static void EngineSetProgress(void *context, uint64_t done, uint64_t total)
 {
   struct ExtractWork *work = (struct ExtractWork *)context;
@@ -463,6 +468,14 @@ static void EngineSetProgress(void *context, uint64_t done, uint64_t total)
   }
   WfmWrite64(payload, work->total);
   WfmWrite64(payload + 8, work->done);
+  const uint64_t now = MonotonicNs();
+  if (now && work->lastProgressNs && work->done && work->done < work->total &&
+      now - work->lastProgressNs < 200000000ULL)
+  {
+    pthread_mutex_unlock(&gTaskMutex);
+    return;
+  }
+  work->lastProgressNs = now;
   fd = work->clientFd;
   if (fd >= 0)
   {
@@ -556,12 +569,6 @@ static void *ExtractWorker(void *argument)
     engineResult = WfmEngineExtract(work->sources[i], work->destinations[i],
         work->password ? work->password : "", work->overwrite != 0,
         &callbacks, message, sizeof(message));
-#if WFM_DEBUG
-    printf("[wfm-perf] request=%llu item=%u result=%d message=%s\n",
-        (unsigned long long)work->requestId, (unsigned)i,
-        engineResult, message);
-    fflush(stdout);
-#endif
     if (engineResult != WFM_ENGINE_OK) break;
     if (work->itemCount > 1 && work->totalPackSize)
       EngineSetProgress(work, 1, 1);
@@ -909,10 +916,6 @@ int main(void)
     return 1;
   }
 
-#if WFM_DEBUG
-  printf("wfm-7zip-helper v%s listening on %s\n",
-      WFM_HELPER_VERSION, WFM_HELPER_SOCKET);
-#endif
   NotifyStarted();
 
   while (!gStopping)

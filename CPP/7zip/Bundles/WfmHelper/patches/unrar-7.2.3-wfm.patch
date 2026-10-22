@@ -1,0 +1,84 @@
+--- a/options.cpp
++++ b/options.cpp
+@@ -21,6 +21,10 @@
+   HashType=HASH_CRC32;
+ #ifdef RAR_SMP
+   Threads=GetNumberOfThreads();
++#ifdef WFM_UNRAR_THREADS
++  // WFM: leave CPU and memory available to the file manager and output writer.
++  Threads=Min(Threads,(uint)WFM_UNRAR_THREADS);
++#endif
+ #endif
+ #ifdef USE_QOPEN
+   QOpenMode=QOPEN_AUTO;
+--- a/unicode.cpp
++++ b/unicode.cpp
+@@ -27,7 +27,7 @@
+     RetCode=false;
+ 
+ // wcstombs is broken in Android NDK r9.
+-#elif defined(_APPLE)
++#elif defined(_APPLE) || defined(WFM_UNRAR_UTF8)
+   WideToUtf(Src,Dest,DestSize);
+ 
+ #elif defined(MBFUNCTIONS)
+@@ -92,7 +92,7 @@
+     RetCode=false;
+ 
+ // mbstowcs is broken in Android NDK r9.
+-#elif defined(_APPLE)
++#elif defined(_APPLE) || defined(WFM_UNRAR_UTF8)
+   UtfToWide(Src,Dest,DestSize);
+ 
+ #elif defined(MBFUNCTIONS)
+--- a/system.cpp
++++ b/system.cpp
+@@ -1,4 +1,7 @@
+ #include "rar.hpp"
++#ifdef WFM_UNRAR_PS5
++#include <cpuid.h>
++#endif
+ 
+ static int SleepTime=0;
+ 
+@@ -229,6 +232,17 @@
+     if ((CPUInfo[3] & 0x2000000)!=0)
+       return SSE_SSE;
+   }
++#elif defined(WFM_UNRAR_PS5)
++  // The payload SDK does not supply the compiler's __cpu_model runtime.
++  // SSE4.1 needs no AVX OS-state support, so keep this dispatch conservative.
++  unsigned a,b,c,d;
++  if (__get_cpuid(1,&a,&b,&c,&d))
++  {
++    if (c & (1u<<19)) return SSE_SSE41;
++    if (c & (1u<<9)) return SSE_SSSE3;
++    if (d & (1u<<26)) return SSE_SSE2;
++    if (d & (1u<<25)) return SSE_SSE;
++  }
+ #elif defined(__GNUC__)
+   if (__builtin_cpu_supports("avx2"))
+     return SSE_AVX2;
+--- a/rijndael.cpp
++++ b/rijndael.cpp
+@@ -2,6 +2,9 @@
+  * This code is based on Szymon Stefanek public domain AES implementation *
+  **************************************************************************/
+ #include "rar.hpp"
++#ifdef WFM_UNRAR_PS5
++#include <cpuid.h>
++#endif
+ 
+ #ifdef USE_SSE
+ #include <wmmintrin.h>
+@@ -111,6 +114,10 @@
+   }
+   else
+     AES_NI=false;
++#elif defined(WFM_UNRAR_PS5)
++  // WFM: retain runtime AES-NI detection without the __cpu_model dependency.
++  unsigned a,b,c,d;
++  AES_NI=__get_cpuid(1,&a,&b,&c,&d) && (c & (1u<<25))!=0;
+ #elif defined(__GNUC__)
+   AES_NI=__builtin_cpu_supports("aes");
+ #endif

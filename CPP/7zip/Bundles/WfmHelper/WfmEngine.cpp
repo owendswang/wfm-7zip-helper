@@ -1,6 +1,6 @@
 #include "WfmEngine.h"
-#include "WfmPerf.h"
 #include "WfmReadAhead.h"
+#include "WfmUnrar.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -22,6 +22,7 @@
 #include "../../../Windows/TimeUtils.h"
 #include "../../Archive/IArchive.h"
 #include "../../Common/FileStreams.h"
+#include "../../Common/StreamUtils.h"
 #include "../../IPassword.h"
 #include "../../UI/Common/LoadCodecs.h"
 
@@ -163,7 +164,8 @@ static int OpenDirectoryTreeAt(int baseFd, const char *path, bool create,
       close(fd);
       return -1;
     }
-    if ((createdNow || chmodEntries) && fchmod(next, 0777) != 0)
+    if ((createdNow || chmodEntries) && (st.st_mode & 07777) != 0777 &&
+        fchmod(next, 0777) != 0)
     {
       close(next);
       close(fd);
@@ -212,9 +214,9 @@ static int OpenMemberParent(int rootFd, const AString &member,
   return parent;
 }
 
-static void ChmodDirectoryTreeFd(int fd)
+static void ChmodDirectoryTreeFd(int fd, bool needsChmod)
 {
-  (void)fchmod(fd, 0777);
+  if (needsChmod) (void)fchmod(fd, 0777);
   const int scanFd = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
   if (scanFd < 0) return;
   DIR *dir = fdopendir(scanFd);
@@ -230,9 +232,13 @@ static void ChmodDirectoryTreeFd(int fd)
     {
       const int child = openat(fd, entry->d_name,
           O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
-      if (child >= 0) { ChmodDirectoryTreeFd(child); close(child); }
+      if (child >= 0)
+      {
+        ChmodDirectoryTreeFd(child, (st.st_mode & 07777) != 0777);
+        close(child);
+      }
     }
-    else if (S_ISREG(st.st_mode))
+    else if (S_ISREG(st.st_mode) && (st.st_mode & 07777) != 0777)
     {
       const int file = openat(fd, entry->d_name, O_RDONLY | O_NOFOLLOW);
       if (file >= 0) { (void)fchmod(file, 0777); close(file); }
@@ -262,10 +268,10 @@ static void SetMemberDirectoryTimeAt(int rootFd, const AString &member,
 static void ChmodMemberTreeAt(int rootFd, const AString &member)
 {
   bool unsafe = false;
-  const int fd = OpenDirectoryTreeAt(rootFd, member.Ptr(), false, false,
+  const int fd = OpenDirectoryTreeAt(rootFd, member.Ptr(), false, true,
       &unsafe);
   if (fd < 0) return;
-  ChmodDirectoryTreeFd(fd);
+  ChmodDirectoryTreeFd(fd, false);
   close(fd);
 }
 
@@ -282,27 +288,16 @@ static const size_t kWfmWriteBufferSize = (size_t)1 << 22;
 static const UInt64 kWfmBufferedFileSize = (UInt64)32 << 20;
 
 static bool WfmUseOutputPipeline(bool sizeDefined, UInt64 size)
-{ return sizeDefined && size >= kWfmBufferedFileSize; }
+{
+  return sizeDefined && size >= kWfmBufferedFileSize;
+}
 
-static int WriteAll(int fd, const Byte *data, size_t size,
-    WfmPerfStats *perf)
+static int WriteAll(int fd, const Byte *data, size_t size)
 {
   size_t offset = 0;
   while (offset < size)
   {
-    const uint64_t start = perf ? WfmPerfNow() : 0;
-    const uint64_t cpuStart = perf ? WfmPerfThreadCpu() : 0;
     const ssize_t written = write(fd, data + offset, size - offset);
-    const int writeErrno = errno;
-    if (perf)
-    {
-      perf->writeNs.fetch_add(WfmPerfNow() - start);
-      const uint64_t cpu = WfmPerfThreadCpu();
-      if (cpuStart && cpu >= cpuStart) perf->writerCpuNs.fetch_add(cpu - cpuStart);
-      if (written > 0) perf->writeBytes.fetch_add((uint64_t)written);
-      perf->writeCalls.fetch_add(1);
-    }
-    errno = writeErrno;
     if (written < 0 && errno == EINTR) continue;
     if (written <= 0) return written < 0 ? errno : EIO;
     offset += (size_t)written;
@@ -336,7 +331,6 @@ class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
   bool _hasMTime;
   CFiTime _mTime;
   const WfmEngineCallbacks *_callbacks;
-  WfmPerfStats *_perf;
 public:
   WfmOutStream(int fd, int parentFd, const char *tempName,
       const char *finalName, const WfmEngineCallbacks *callbacks,
@@ -346,8 +340,7 @@ public:
       _buffer(buffered ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
       _writeBuffer(_buffer ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
       _bufferSize(0), _pendingSize(0), _pending(false), _writing(false),
-      _stop(false), _async(false), _hasMTime(false), _callbacks(callbacks),
-      _perf(WfmPerfCurrent())
+      _stop(false), _async(false), _hasMTime(false), _callbacks(callbacks)
   {
     snprintf(_tempName, sizeof(_tempName), "%s", tempName);
     snprintf(_finalName, sizeof(_finalName), "%s", finalName);
@@ -433,7 +426,7 @@ private:
       _pending = false;
       _writing = true;
       pthread_mutex_unlock(&_writeMutex);
-      const int error = WriteAll(_fd, data, size, _perf);
+      const int error = WriteAll(_fd, data, size);
       pthread_mutex_lock(&_writeMutex);
       _writing = false;
       if (error)
@@ -449,10 +442,8 @@ private:
   {
     pthread_mutex_lock(&_writeMutex);
     if (!drain) _pending = false;
-    const uint64_t waitStart = _perf ? WfmPerfNow() : 0;
     while (_writing || (drain && _pending))
       pthread_cond_wait(&_writeCond, &_writeMutex);
-    if (_perf) _perf->waitNs.fetch_add(WfmPerfNow() - waitStart);
     const bool result = !_writeError;
     _stop = true;
     pthread_cond_signal(&_writeCond);
@@ -476,10 +467,8 @@ private:
     if (_async)
     {
       pthread_mutex_lock(&_writeMutex);
-      const uint64_t waitStart = _perf ? WfmPerfNow() : 0;
       while (_pending || _writing)
         pthread_cond_wait(&_writeCond, &_writeMutex);
-      if (_perf) _perf->waitNs.fetch_add(WfmPerfNow() - waitStart);
       if (_writeError)
       {
         pthread_mutex_unlock(&_writeMutex);
@@ -495,7 +484,7 @@ private:
       pthread_mutex_unlock(&_writeMutex);
       return true;
     }
-    const int error = WriteAll(_fd, _buffer, _bufferSize, _perf);
+    const int error = WriteAll(_fd, _buffer, _bufferSize);
     if (error)
     {
       _writeError = true;
@@ -550,7 +539,6 @@ static WfmOutStream *CreateOutputStreamAt(int rootFd, const AString &member,
 Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
     UInt32 *processedSize))
 {
-  ssize_t written;
   if (processedSize) *processedSize = 0;
   if (IsCanceled(_callbacks)) return E_ABORT;
   if (HasWriteError()) return E_FAIL;
@@ -563,38 +551,20 @@ Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
       if (_bufferSize == kWfmWriteBufferSize && !Flush()) return E_FAIL;
       size_t count = kWfmWriteBufferSize - _bufferSize;
       if (count > size - accepted) count = size - accepted;
-      const uint64_t copyStart = _perf ? WfmPerfNow() : 0;
       memcpy(_buffer + _bufferSize, bytes + accepted, count);
-      if (_perf)
-      {
-        _perf->copyNs.fetch_add(WfmPerfNow() - copyStart);
-        _perf->copyBytes.fetch_add(count);
-      }
       _bufferSize += count;
       accepted += (UInt32)count;
     }
     if (processedSize) *processedSize = accepted;
     return S_OK;
   }
-  do
+  const int error = WriteAll(_fd, (const Byte *)data, size);
+  if (error)
   {
-    const uint64_t start = _perf ? WfmPerfNow() : 0;
-    written = write(_fd, data, size);
-    const int writeErrno = errno;
-    if (_perf)
-    {
-      _perf->writeNs.fetch_add(WfmPerfNow() - start);
-      if (written > 0) _perf->writeBytes.fetch_add((uint64_t)written);
-      _perf->writeCalls.fetch_add(1);
-    }
-    errno = writeErrno;
-  } while (written < 0 && errno == EINTR);
-  if (written < 0)
-  {
-    if (errno == ENOSPC || errno == EDQUOT) _noSpace = true;
+    if (error == ENOSPC || error == EDQUOT) _noSpace = true;
     return E_FAIL;
   }
-  if (processedSize) *processedSize = (UInt32)written;
+  if (processedSize) *processedSize = size;
   return S_OK;
 }
 
@@ -731,6 +701,7 @@ class WfmExtractCallback Z7_final:
   int _rootFd;
   const WfmEngineCallbacks *_callbacks;
   bool _overwrite;
+  bool _spaceChecked;
   AString _defaultName;
   CObjectVector<AString> _topDirectories;
   CObjectVector<AString> _directoryTimePaths;
@@ -750,7 +721,7 @@ public:
       const WfmEngineCallbacks *callbacks):
       _archive(archive), _streamSpec(NULL),
       _rootFd(openat(rootFd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)),
-      _callbacks(callbacks), _overwrite(overwrite),
+      _callbacks(callbacks), _overwrite(overwrite), _spaceChecked(false),
       _defaultName(strrchr(source, '/') ? strrchr(source, '/') + 1 : source),
       _progressDone(0), _progressTotal(packSize),
       PasswordRequested(false), UnsafePath(false), OverwriteRequired(false),
@@ -808,6 +779,7 @@ public:
   bool CurrentStreamNoSpace() const
     { return _streamSpec && _streamSpec->NoSpace(); }
   const AString &DefaultName() const { return _defaultName; }
+  void SetSpaceChecked() { _spaceChecked = true; }
 };
 
 Z7_COM7F_IMF(WfmExtractCallback::SetTotal(UInt64 total))
@@ -820,7 +792,6 @@ Z7_COM7F_IMF(WfmExtractCallback::SetTotal(UInt64 total))
 
 Z7_COM7F_IMF(WfmExtractCallback::SetCompleted(const UInt64 *value))
 {
-  if (WfmPerfStats *perf = WfmPerfCurrent()) perf->Report();
   if (IsCanceled(_callbacks)) return E_ABORT;
   if (value)
   {
@@ -888,7 +859,8 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
   NWindows::NCOM::CPropVariant sizeProp;
   struct statvfs space;
   if (_archive->GetProperty(index, kpidSize, &sizeProp) == S_OK &&
-      sizeProp.vt == VT_UI8 && fstatvfs(_rootFd, &space) == 0 &&
+      sizeProp.vt == VT_UI8 && sizeProp.uhVal.QuadPart && !_spaceChecked &&
+      fstatvfs(_rootFd, &space) == 0 &&
       sizeProp.uhVal.QuadPart > (UInt64)space.f_bavail * space.f_frsize)
   {
     NoSpace = true;
@@ -1001,12 +973,28 @@ static bool InspectArchiveItems(IInArchive *archive, int rootFd,
 
 static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
     const UString &source, int preferredFormat,
-    WfmOpenCallback *openSpec, CMyComPtr<IInArchive> &archive)
+    WfmOpenCallback *openSpec, CMyComPtr<IInArchive> &archive, bool &unrarBackend)
 {
   const unsigned count = codecs.Formats.Size();
-  for (unsigned pass = 0; pass <= count; ++pass)
+  for (unsigned pass = 0; pass <= count + 1; ++pass)
   {
-    const int formatIndex = pass == 0 ? preferredFormat : (int)(pass - 1);
+    // Preserve the extension-preferred handler before scanning for embedded
+    // RAR signatures (a ZIP can itself contain a stored RAR member).
+    if (pass == 1)
+    {
+      CMyComPtr<IInArchive> rar = WfmCreateUnrarArchive(source, openSpec->Callbacks);
+      const HRESULT rarResult = rar->Open(NULL, NULL, openSpec);
+      if (rarResult == S_OK)
+      {
+        archive = rar;
+        unrarBackend = true;
+        return S_OK;
+      }
+      rar->Close();
+      if (rarResult != S_FALSE) return rarResult;
+      continue;
+    }
+    const int formatIndex = pass == 0 ? preferredFormat : (int)(pass - 2);
     if (formatIndex < 0 || (unsigned)formatIndex >= count ||
         (pass != 0 && formatIndex == preferredFormat))
       continue;
@@ -1035,12 +1023,53 @@ static HRESULT OpenWithRegisteredFormats(CCodecs &codecs,
   return S_FALSE;
 }
 
+static HRESULT OpenSplit7z(CCodecs &codecs, WfmOpenCallback *openSpec,
+    CMyComPtr<IInArchive> &archive, bool &recognized, UInt64 &packSize)
+{
+  CMyComPtr<IInArchiveGetStream> getStream;
+  RINOK(archive->QueryInterface(IID_IInArchiveGetStream, (void **)&getStream))
+  CMyComPtr<ISequentialInStream> sequential;
+  RINOK(getStream->GetStream(0, &sequential))
+  if (!sequential) return E_FAIL;
+  CMyComPtr<IInStream> stream;
+  RINOK(sequential->QueryInterface(IID_IInStream, (void **)&stream))
+  Byte signature[6];
+  size_t size = sizeof(signature);
+  RINOK(ReadStream(stream, signature, &size))
+  if (size != sizeof(signature) || memcmp(signature, "7z\xbc\xaf\x27\x1c", 6))
+    return S_OK; // Plain split files retain their existing join behavior.
+  recognized = true;
+  RINOK(stream->Seek(0, STREAM_SEEK_END, &packSize))
+  RINOK(stream->Seek(0, STREAM_SEEK_SET, NULL))
+  const int format = codecs.FindFormatForArchiveName(UString(L"archive.7z"));
+  if (format < 0) return E_NOTIMPL;
+  CMyComPtr<IInArchive> inner;
+  RINOK(codecs.CreateInArchive((unsigned)format, inner))
+  if (!inner) return E_FAIL;
+  openSpec->PasswordRequested = false;
+  openSpec->MissingVolume.Empty(); // Split's final probe denotes normal EOF.
+  openSpec->ArchiveName.DeleteFrom(openSpec->ArchiveName.Len() - 4);
+  CMyComPtr<IInStream> input = new WfmReadAheadStream(stream);
+  const UInt64 scanSize = 1 << 23;
+  const HRESULT result = inner->Open(input, &scanSize, openSpec);
+  if (result != S_OK)
+  {
+    inner->Close();
+    return result;
+  }
+  // The upstream multistream owns references to all volume streams. Closing
+  // the Split handler does not close the streams retained by the inner reader.
+  archive->Close();
+  archive = inner;
+  return S_OK;
+}
+
 int WfmEngineExtract(const char *source, const char *destination,
     const char *password, bool overwrite,
     const WfmEngineCallbacks *callbacks,
     char *message, unsigned int messageSize)
 {
-  WfmPerfStats perf(source);
+  WfmReadAheadScope readAhead;
   try
   {
     const bool splitContainer = EndsWithNoCase(source, ".001");
@@ -1086,8 +1115,13 @@ int WfmEngineExtract(const char *source, const char *destination,
       else
         openSpec->SourceDirectory = "./";
     }
+    bool unrarBackend = false;
     HRESULT result = OpenWithRegisteredFormats(codecs, sourceU,
-        preferredFormat, openSpec, archive);
+        preferredFormat, openSpec, archive, unrarBackend);
+    bool split7z = false;
+    UInt64 splitPackSize = 0;
+    if (result == S_OK && splitContainer)
+      result = OpenSplit7z(codecs, openSpec, archive, split7z, splitPackSize);
     if (result != S_OK)
     {
       if (IsCanceled(callbacks)) return WFM_ENGINE_CANCELED;
@@ -1105,6 +1139,11 @@ int WfmEngineExtract(const char *source, const char *destination,
         }
         SetMessage(message, messageSize, "Archive password is incorrect");
         return WFM_ENGINE_BAD_PASSWORD;
+      }
+      if (split7z)
+      {
+        SetMessage(message, messageSize, "Split 7z archive is damaged or incomplete");
+        return WFM_ENGINE_DATA_ERROR;
       }
       SetMessage(message, messageSize, result == E_FAIL ?
           "Cannot open archive" : "Archive format is not available");
@@ -1125,7 +1164,7 @@ int WfmEngineExtract(const char *source, const char *destination,
     }
 
     const bool compoundTar = IsCompoundTarSource(source);
-    const bool recursiveContainer = compoundTar || splitContainer;
+    const bool recursiveContainer = compoundTar || (splitContainer && !split7z);
     WfmEngineCallbacks stageCallbacks;
     const WfmEngineCallbacks *extractCallbacks = callbacks;
     if (recursiveContainer && callbacks)
@@ -1136,10 +1175,13 @@ int WfmEngineExtract(const char *source, const char *destination,
       extractCallbacks = &stageCallbacks;
     }
     struct stat sourceStat;
-    const UInt64 packSize = stat(source, &sourceStat) == 0 &&
-        sourceStat.st_size > 0 ? (UInt64)sourceStat.st_size : 0;
+    const UInt64 packSize = split7z ? splitPackSize :
+        (stat(source, &sourceStat) == 0 && sourceStat.st_size > 0 ?
+        (UInt64)sourceStat.st_size : 0);
+    AString logicalSource(source);
+    if (split7z) logicalSource.DeleteFrom(logicalSource.Len() - 4);
     WfmExtractCallback *extractSpec = new WfmExtractCallback(archive,
-        source, rootFd.Get(), overwrite, packSize, extractCallbacks);
+        logicalSource.Ptr(), rootFd.Get(), overwrite, packSize, extractCallbacks);
     CMyComPtr<IArchiveExtractCallback> extractCallback = extractSpec;
     extractSpec->Password = passwordU;
     AString conflicts;
@@ -1155,12 +1197,15 @@ int WfmEngineExtract(const char *source, const char *destination,
     }
     struct statvfs space;
     if (unpackSizeDefined && unpackSize &&
-        fstatvfs(rootFd.Get(), &space) == 0 &&
-        unpackSize > (UInt64)space.f_bavail * space.f_frsize)
+        fstatvfs(rootFd.Get(), &space) == 0)
     {
-      archive->Close();
-      SetMessage(message, messageSize, "Not enough free space for extraction");
-      return WFM_ENGINE_NO_SPACE;
+      if (unpackSize > (UInt64)space.f_bavail * space.f_frsize)
+      {
+        archive->Close();
+        SetMessage(message, messageSize, "Not enough free space for extraction");
+        return WFM_ENGINE_NO_SPACE;
+      }
+      extractSpec->SetSpaceChecked();
     }
     if (!overwrite && hasConflict)
     {
@@ -1168,7 +1213,7 @@ int WfmEngineExtract(const char *source, const char *destination,
       SetMessage(message, messageSize, conflicts.Ptr());
       return WFM_ENGINE_OVERWRITE_REQUIRED;
     }
-    perf.BeginExtract();
+    readAhead.BeginExtract();
     result = archive->Extract(NULL, (UInt32)(Int32)-1, false, extractCallback);
     archive->Close();
     if (extractSpec->CurrentStreamNoSpace()) extractSpec->NoSpace = true;
@@ -1180,6 +1225,13 @@ int WfmEngineExtract(const char *source, const char *destination,
         extractSpec->OperationResult != NArchive::NExtract::NOperationResult::kOK;
     if (extractionFailed) extractSpec->AbortCurrentOutput();
     if (canceled) return WFM_ENGINE_CANCELED;
+    // The Split handler probes a nonexistent next volume to find normal EOF.
+    // UnRAR reports a missing required volume here instead.
+    if (unrarBackend && !openSpec->MissingVolume.IsEmpty())
+    {
+      SetMessage(message, messageSize, openSpec->MissingVolume.Ptr());
+      return WFM_ENGINE_MISSING_VOLUME;
+    }
     if (extractSpec->UnsafePath)
     {
       SetMessage(message, messageSize, "Archive contains an unsafe path");
@@ -1236,7 +1288,7 @@ int WfmEngineExtract(const char *source, const char *destination,
       }
       return nestedResult;
     }
-    if (splitContainer)
+    if (splitContainer && !split7z)
     {
       const char *base = strrchr(source, '/');
       base = base ? base + 1 : source;

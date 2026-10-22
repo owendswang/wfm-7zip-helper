@@ -671,12 +671,7 @@ enum FilterType
   FILTER_ARM
 };
 
-#ifdef WFM_RAR_LARGE_OUTPUT
-// Helper-only output quantum; DecodeLZ still caps each step at the window end.
-static const size_t kWriteStep = (size_t)1 << 22;
-#else
 static const size_t kWriteStep = (size_t)1 << 18;
-#endif
       // (size_t)1 << 22; // original-unrar
 
 // Original unRAR claims that maximum possible filter block size is (1 << 16) now,

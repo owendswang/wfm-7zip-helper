@@ -1,50 +1,10 @@
 # WFM 7-Zip helper
 
-## Performance print logs
-
-PS5 release builds (`make` / `make ps5`) omit performance and informational
-print logs. Use `make debug` to enable them; Linux builds always retain them
-for PC debugging. Runtime error messages remain enabled in release builds.
-Prefetch and buffered output are identical in both PS5 modes.
-
-Debug builds print `[wfm-perf]` lines to stdout, flushed immediately so an
-elfldr/netcat connection can capture them. Logs start at each archive open,
-then sample at most once per two seconds when input reads or decoder progress
-callbacks run. A final sample is printed after streams have been cleaned up,
-including on cancel/error; the following request result is `0` on success.
-Sample IDs distinguish concurrent archive calls. Passwords are never logged.
-
-Rates use **MiB/s**. `out_avg` is successful output bytes divided by extraction
-wall time; `out_recent` and `in_recent` use the latest sample interval.
-`read_call_rate` and `write_call_rate` divide interval bytes by time spent inside
-file I/O calls only: they are not end-to-end throughput or physical-media
-benchmarks. The exact totals are `in_bytes` and `out_bytes`.
-
-`read_ms`, `write_ms`, `writer_wait_ms`, and `copy_ms` are cumulative times.
-`recent_read`, `recent_writer_wait`, and `recent_copy` divide those counter
-deltas by interval wall time. Writer wait measures producer backpressure and
-final draining; copy measures copying into helper-owned output buffers.
-`prefetch_wait_ms` measures waits for the input reader; `input_copy_ms` and
-`input_copied` measure copying prefetched input into decoder-owned buffers.
-These times overlap across threads and must not be added as exclusive stages.
-They do not separately measure AES, checksum, or pure decoder computation.
-
-CPU percentages are cumulative: `extract_thread_cpu` covers the caller thread;
-`write_call_cpu` covers CPU time inside buffered file-write calls (not the
-entire writer thread); `process_cpu` includes all helper tasks. CPU clock
-availability and the selected global AES-CBC function are logged at
-extraction start. AES dispatch reports the
-available implementation, not whether a particular archive uses encryption.
-Input I/O hooks are guarded by `WFM_PERF` and affect only helper builds.
-Read counters cover instrumented caller-thread reads and the helper's prefetch
-worker after archive opening/inspection. They include speculative bytes that
-can be discarded on a seek, so `in_bytes` can exceed the archive size.
-Other decoder threads and direct container staging reads are not covered.
-Write metrics count accepted `write()`
-bytes; they do not establish persistence on physical media.
-
 `wfm-7zip-helper.elf` is a separate, long-running PS5 payload used by
 ps5-web-file-mgr for archive extraction.
+PS5 and Linux builds omit experimental controls and performance logging.
+Runtime error messages remain enabled. The main program computes user-visible
+speed and ETA from normal progress events.
 
 ## Lifecycle
 
@@ -54,7 +14,7 @@ ps5-web-file-mgr for archive extraction.
 3. The helper sets its process name to `wfm-7zip-helper`, terminates any older
    process with that exact name, and then acquires a single-instance lock.
 4. It listens only on `/system_tmp/wfm-7zip-helper.sock` and displays the
-   notification `WFM 7zip helper v26.03-2` after `bind()` and `listen()` succeed.
+   notification `WFM 7zip helper v26.04-0` after `bind()` and `listen()` succeed.
 5. If the fixed socket cannot be created or listened on, the helper exits with
    an error; it never selects an alternate path or network port.
 6. The helper remains running and accepts local IPC requests.
@@ -114,25 +74,36 @@ and `ATTACH_TASK` to rebuild its task list and resume events, then sends
 own single-file-task policy; helper concurrency remains available internally.
 
 The transport implements the complete task exchange and `PING` / `PONG`.
-The extraction worker is connected to upstream registered handlers for 7z,
-ZIP, RAR/RAR5, TAR, GZIP, BZIP2, XZ, Zstandard, LZMA, PPMd, ARJ, CPIO, LZH,
-CAB and XAR. It tries the extension-preferred handler first and then uses each
-handler's native signature probe, so a valid archive can still be recognized
+RAR/RAR5 input uses the bundled RARLAB UnRAR backend. Other input is connected
+to upstream registered handlers for 7z, ZIP, TAR, GZIP, BZIP2, XZ, Zstandard,
+LZMA, PPMd, ARJ, CPIO, LZH, CAB and XAR. The engine tries the extension-preferred
+7-Zip handler, then RAR signatures (including SFX prefixes within UnRAR's 4 MiB
+scan), and then each remaining handler's native signature probe. A ZIP containing
+a stored RAR member still opens as ZIP. A valid archive can still be recognized
 under a wrong extension. Compound TAR compression (`.tar.gz`, `.tgz`,
 `.tar.bz2`, `.tbz`, `.tbz2`, `.tar.xz`, `.txz`) is decoded and then extracted
-as TAR. Numbered split input (`.001`) requires its next `.002` volume, is
-joined first and, when the joined output is itself an archive, probed and
-extracted recursively. Missing requested volumes return their exact file name.
+as TAR. Numbered split input (`.001`) requires its next `.002` volume. When its
+combined input starts with a 7z signature, the inner 7z handler reads directly
+from the seekable volume stream without writing a joined archive. Normal space,
+conflict, path, output, progress and cancellation handling applies to the inner
+members. Recognized damaged or encrypted 7z input does not fall back to staging.
+Other split payloads retain joining and recursive extraction; plain split files
+remain joined output. An absent `.002` is reported by name; later missing or
+truncated split-7z volumes can report damaged/incomplete input when the Split
+handler reaches EOF early. Native RAR required-volume errors retain their names.
 Password, progress, current-file and cancel callbacks are connected. A single
-archive uses its native 7-Zip handler `SetTotal()` / `SetCompleted()` values.
+archive uses unpacked-byte `SetTotal()` / `SetCompleted()` values from its backend.
 For a multi-archive request, progress follows 7-Zip's UI algorithm: the total is
 the sum of archive file sizes and each archive's native ratio is scaled to that
-archive's file size. No archive-member scan is performed. Cancellation is
-checked from both 7-Zip progress and output writes.
+archive's file size. The existing member inspection pass supplies size and
+conflict checks. Cancellation is checked from backend callbacks and output writes.
+Progress messages are limited to one every 200 ms during extraction, with
+immediate initial and final updates. Internal counters still update on every
+callback. The main program continues to calculate the displayed speed and ETA.
 
 ## Output safety and limits
 
-Archive members are normalized as 7-Zip presents them for extraction.
+Archive members are normalized as the selected backend presents them for extraction.
 Absolute paths, drive-style paths, `.` / `..`, control characters and
 filesystem-invalid component/path lengths reject the archive. Archive symbolic
 links, hard links and special nodes are silently skipped.
@@ -153,8 +124,9 @@ There is no custom archive-bomb scoring, item-count limit, recursive archive
 scan, or compression-ratio policy. During the existing member/conflict pass,
 known `kpidSize` values are summed once and compared with destination free
 space; if any file size is unknown, this whole-archive check is skipped.
-The handler-provided size of each file is still compared with currently
-available space immediately before that file is opened. Each regular file is written to
+When the whole-archive size cannot be checked, each known nonempty member size
+is compared with available space before that file is opened. Actual writes
+still report disk-full errors if space changes after preflight. Each regular file is written to
 a uniquely named same-directory `.wfm-part-*` file created with `O_EXCL` and is
 renamed to its final name only after 7-Zip reports that individual item as
 successfully extracted. There is no whole-folder staging, old-file backup, or
@@ -173,18 +145,29 @@ cancellation or failure it discards queued data, joins any in-flight write and
 removes the temporary file. If the writer cannot start, output falls back to
 synchronous buffering; if the buffer cannot be allocated, it writes directly.
 
-Input streams preserve native size/property interfaces and use a separate
+7-Zip input streams preserve native size/property interfaces and use a separate
 reader with two owned 2 MiB buffers. Prefetch starts lazily on reads of at least
 1 MiB during extraction, avoiding speculative reads for small members and
 metadata. Seek stops and joins the worker, rewinds to the consumed logical
 position, then performs the requested seek. Startup failure falls back to
 ordinary synchronous reads. Extra memory is bounded to 4 MiB per input stream.
 
-Helper builds define `WFM_RAR_LARGE_OUTPUT`: RAR5's output quantum is 4 MiB
-instead of 256 KiB, still capped by the dictionary-window boundary. This reduces
-output callback/write-call overhead while preserving independent buffered
-writing. The helper copies decoder output into owned buffers; it does not make
-RAR5 decoding itself multithreaded.
+RAR input uses UnRAR's own buffering and internal RAR5 multithreaded decoder,
+with the detected thread count capped at four. RAR versions and data blocks
+that do not support parallel decoding retain their native serial behavior.
+The adapter lists metadata through UnRAR and exposes the same property and
+extraction callback interfaces used by the 7-Zip output layer. It invokes only
+`RAR_TEST` or `RAR_SKIP`, never `RAR_EXTRACT`: decompressed data arrives through
+`UCM_PROCESSDATA`, is copied into helper-owned output buffers, and is published
+only after native checksum verification and writer completion. Archive links,
+including file-copy redirections, are skipped. No destination path is passed
+to UnRAR, and no native archive filesystem output is enabled.
+
+UnRAR has a global error handler, so its native listing/extraction sessions are
+serialized across RAR tasks. A waiting task remains cancellable. RAR5 worker
+threads within one session remain enabled. Non-RAR format detection and
+extraction do not acquire this lock. The helper name, ELF path, socket, framing,
+message types and password/progress/error events are unchanged.
 
 File and explicit directory modification times supplied by the archive handler
 are restored after successful output publication. Every extracted regular file
@@ -202,6 +185,13 @@ This is a new extraction-only Bundle. Both builds define `Z7_EXTRACT_ONLY`.
 and crypto readers. It does not link the
 7-Zip GUI, FileManager, Agent, SFX, benchmark, archive creation/update, or
 encoder objects.
+7-Zip's RAR handlers, RAR decoders and RAR crypto objects are omitted.
+`UnrarObjects.mk` builds UnRAR with `RARDLL` and `RAR_SMP`. `PrepareUnrar.py`
+downloads and verifies the pinned source archive, then applies
+`patches/unrar-7.2.3-wfm.patch` inside each build directory. Downloaded and
+extracted third-party sources are ignored by Git. `make clean` removes the
+extracted sources and objects but keeps the shared archive in `downloads/`.
+The source version, checksum and local changes are recorded in `UNRAR.md`.
 
 The PS5 compiler advertises newer x86 instruction support than its intrinsic
 headers provide. Guarded upstream changes add opt-out macros for VAES
@@ -219,7 +209,7 @@ are recorded in `THIRD_PARTY_NOTICES.md`; upstream license texts remain under
 
 ## Builds
 
-From the repository root, `make` builds both the PS5 ELF and the Linux test
+From the repository root, `make` builds both the PS5 ELF and the Linux helper
 binary using the same helper sources:
 
 ```sh
@@ -240,34 +230,9 @@ make ps5
 make linux
 ```
 
-`make debug` builds the PS5 payload with diagnostic prints enabled (and the
-unchanged Linux debug binary). It still writes `wfm-7zip-helper.elf`. PS5 debug
-and release objects are cached separately; switching back with `make ps5`
-selects the release objects without needing `make clean`.
-
 The PS5 build uses `$PS5_PAYLOAD_SDK/toolchain/prospero.mk`. The Linux daemon
 uses `/tmp/wfm-7zip-helper.sock`; the PS5 daemon uses the required
 `/system_tmp/wfm-7zip-helper.sock`.
-
-Linux output-stream regression checks use AddressSanitizer and
-UndefinedBehaviorSanitizer and cover full and partial buffers, short writes,
-`EINTR`, worker-start failure, cancellation, `ENOSPC` and zero-byte writes.
-They also cover the exact size threshold, either output-buffer allocation
-failing, a slow writer under repeated backpressure, and `ENOSPC` after a
-successful initial write:
-
-```sh
-make -C CPP/7zip/Bundles/WfmHelper -f makefile.linux test-output
-```
-
-`test-input` checks prefetch bytes, short reads, EOF/error restart, relative and
-end seeks, small-read threshold, worker-start fallback and in-flight shutdown.
-`test-input-release` runs the same checks with diagnostic printing disabled,
-including automatic prefetch activation during extraction.
-On systems where LeakSanitizer cannot inspect processes, run these targets
-with `ASAN_OPTIONS=detect_leaks=0` (address/undefined checks remain enabled).
-`_o_linux/EngineExtractTest` is a native registered-handler integration harness:
-pass an archive, an existing destination directory, and optionally a password.
 
 Deployment defaults to elfldr port 9021:
 

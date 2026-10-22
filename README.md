@@ -1,6 +1,6 @@
 # WFM 7-Zip Helper
 
-A separate extraction helper for [PS5 Web File Manager](https://github.com/owendswang/ps5-web-file-manager). It uses 7-Zip's native archive handlers and runs as an independent PS5 payload.
+A separate extraction helper for [PS5 Web File Manager](https://github.com/owendswang/ps5-web-file-manager). It uses RARLAB UnRAR for RAR archives and 7-Zip's native handlers for other formats, and runs as an independent PS5 payload.
 
 ## Brief
 
@@ -17,10 +17,12 @@ PS5 Web File Manager will start it through the local ELF loader during startup. 
 ## Features
 
 - Extract 7z, RAR/RAR5, ZIP/ZIPX, TAR, GZIP, BZIP2, XZ, Zstandard, Unix Compress, LZMA, PPMd, ARJ, CPIO, LZH/LHA, CAB, XAR/XIP, and numbered split archives.
+- Use UnRAR's internal RAR5 multithreaded decoding with up to four threads, plus the existing buffered output writer. The backend is included in the same helper; the main program and IPC protocol need no update.
 - Support files ending with `.7z`, `.001`, `.zip`, `.zipx`, `.rar`, `.part01.rar`, `.arj`, `.bz2`, `.bzip2`, `.tbz`, `.tbz2`, `.cab`, `.gz`, `.gzip`, `.tgz`, `.tpz`, `.lzh`, `.lha`, `.tar`, `.xz`, `.txz`, `.z`, `.taz`, `.zst`, `.tzst`, `.xar`, `.xip`, `.cpio`, `.lzma`, and `.pmd` through PS5 Web File Manager.
 - Decode and extract compound TAR archives ending with `.tar.gz`, `.tgz`, `.tar.bz2`, `.tbz`, `.tbz2`, `.tar.xz`, or `.txz`.
 - Load subsequent multipart volumes automatically. Only the first volume is submitted directly: base `.rar`, `.part01.rar`, or `.001`.
-- Probe registered 7-Zip handlers after trying the extension-preferred handler, allowing supported archives with an incorrect extension to be recognized.
+- Extract split 7z archives directly across `.001`, `.002`, and subsequent volumes without creating a joined `.7z` file.
+- Try the extension-preferred 7-Zip handler, then RAR signatures and the remaining registered handlers, allowing supported archives with an incorrect extension to be recognized.
 - Support encrypted archives, overwrite confirmation, progress, current-file reporting, cancellation, and sequential multi-archive tasks.
 - Retain running and completed task state while PS5 Web File Manager restarts, provided the helper process remains alive.
 - Reject unsafe archive paths and prevent output traversal through symbolic links.
@@ -38,7 +40,12 @@ The PS5 build requires [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/
 export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
 ```
 
-Build both the PS5 helper and Linux test binary from the repository root:
+The build host also needs Python 3, curl, tar and patch. Make downloads
+`unrarsrc-7.2.3.tar.gz` on first use, verifies its SHA-256 on every build and
+applies the local patch in each build directory. `make clean` retains the
+downloaded archive. See [UnRAR build notes](CPP/7zip/Bundles/WfmHelper/UNRAR.md).
+
+Build both the PS5 helper and Linux helper from the repository root:
 
 ```sh
 make
@@ -98,15 +105,15 @@ Starting a new helper terminates an older process with the exact name `wfm-7zip-
 ## Credits
 
 - **[7-Zip](https://7-zip.org/):** Archive handlers, decoders, crypto readers, and supporting library code.
+- **[RARLAB UnRAR](https://www.rarlab.com/rar_add.htm):** RAR/RAR5 archive reading, decryption, checksum verification and multithreaded RAR5 decoding.
 - **[PS5 Web File Manager](https://github.com/owendswang/ps5-web-file-manager):** Browser UI, task authority, extraction requests, confirmation flow, and helper integration.
 - **[ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk):** PS5 payload toolchain and platform libraries.
 
 ## License
 
-This repository is based on **7-Zip 26.03**, upstream commit `0766b733fe3e06dd2a7f9a3cfbf2108ac73abd17`, with WFM-specific extraction-helper modifications. It is not covered by one permissive license:
-
 - Most 7-Zip source code is licensed under **GNU LGPL-2.1-or-later**.
 - `CPP/7zip/Compress/Rar*` code is licensed under **GNU LGPL-2.1-or-later with the unRAR restriction**. It must not be used to recreate the proprietary RAR compression algorithm or to develop a RAR-compatible archiver.
+- The UnRAR dependency uses the separate **UnRAR License**, not LGPL. Make downloads the pinned source package, verifies its SHA-256 and applies the repository patch. The helper links this RAR backend instead of 7-Zip's RAR handlers and decoders. Preserve its [full license](CPP/7zip/Bundles/WfmHelper/UNRAR-LICENSE.txt), including the restrictions on RAR compression.
 - `CPP/7zip/Compress/LzfseDecoder.cpp` and `C/ZstdDec.c` are licensed under **BSD-3-Clause**.
 - `C/Xxh64.c` is licensed under **BSD-2-Clause**.
 - Files explicitly marked as public domain remain public domain.
@@ -114,6 +121,6 @@ This repository is based on **7-Zip 26.03**, upstream commit `0766b733fe3e06dd2a
 
 The authoritative 7-Zip license text and component exceptions are in [`DOC/License.txt`](DOC/License.txt). The exact upstream revision, linked exceptions, and WFM modification summary are in [`CPP/7zip/Bundles/WfmHelper/THIRD_PARTY_NOTICES.md`](CPP/7zip/Bundles/WfmHelper/THIRD_PARTY_NOTICES.md). Copyright and license notices inside individual source files remain authoritative for those files.
 
-When distributing `wfm-7zip-helper.elf`, preserve the applicable notices and provide the corresponding helper source and build scripts, or a valid written source offer, as required by the LGPL. Include or link `DOC/License.txt` and `THIRD_PARTY_NOTICES.md` in the release materials. The BSD notices and the unRAR restriction must also be preserved.
+When distributing `wfm-7zip-helper.elf`, preserve the applicable notices and provide the corresponding helper source and build scripts, or a valid written source offer, as required by the LGPL. Include `DOC/License.txt`, `THIRD_PARTY_NOTICES.md` and `UNRAR-LICENSE.txt` in the release materials. The BSD notices and the unRAR restriction must also be preserved. Fetching UnRAR during the build does not remove its license conditions from the resulting binary.
 
 `wfm-7zip-helper.elf` is not embedded in or linked with `web-file-mgr.elf`; they are independently built and distributed programs communicating over a local Unix socket. PS5 Web File Manager's GPL license does not replace or remove the helper's LGPL, BSD, public-domain, or unRAR terms.
