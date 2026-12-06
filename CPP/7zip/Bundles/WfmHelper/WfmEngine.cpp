@@ -1057,9 +1057,8 @@ static HRESULT OpenSplit7z(CCodecs &codecs, WfmOpenCallback *openSpec,
     inner->Close();
     return result;
   }
-  // The upstream multistream owns references to all volume streams. Closing
-  // the Split handler does not close the streams retained by the inner reader.
-  archive->Close();
+  // The Split handler now serves as the stream. The inner reader keeps it
+  // alive, and closing it here would clear its volumes.
   archive = inner;
   return S_OK;
 }

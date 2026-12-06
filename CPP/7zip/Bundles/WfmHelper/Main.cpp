@@ -27,7 +27,7 @@
 #include <sys/prctl.h>
 #endif
 
-#define WFM_HELPER_VERSION "26.04-0"
+#define WFM_HELPER_VERSION "26.06-0"
 #define WFM_HELPER_PROCESS_NAME "wfm-7zip-helper"
 
 #ifdef WFM_PLATFORM_PS5

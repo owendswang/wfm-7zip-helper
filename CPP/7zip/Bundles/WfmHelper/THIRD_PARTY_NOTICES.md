@@ -1,7 +1,7 @@
 # WFM 7-Zip helper third-party notices
 
-The helper is built from 7-Zip 26.04 source at upstream commit
-`9128b80e3a471108678e2b3ec3c985861c8d7b0f` plus the WFM-specific changes
+The helper is built from 7-Zip 26.06 source at upstream commit
+`d3296e39e1f1f92c7b41c0c3848e65640428d42d` plus the WFM-specific changes
 listed below. The corresponding source tree must be distributed with, or made
 available alongside, the helper binary.
 
