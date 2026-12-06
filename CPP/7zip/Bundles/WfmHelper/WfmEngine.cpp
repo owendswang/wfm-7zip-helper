@@ -13,6 +13,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../Common/MyCom.h"
@@ -292,6 +293,23 @@ static bool WfmUseOutputPipeline(bool sizeDefined, UInt64 size)
   return sizeDefined && size >= kWfmBufferedFileSize;
 }
 
+// On PS5 USB drives (exFAT), a long write can fall to ~50 MiB/s and stay there
+// until something opens the file again (an FTP listing does it). Opening and
+// closing the file being written once a second keeps it at full speed.
+static const UInt64 kWfmReopenIntervalMs = 1000;
+
+static bool WfmReopenWhileWriting(const char *destination)
+{
+  return destination && strncmp(destination, "/mnt/usb", 8) == 0;
+}
+
+static UInt64 WfmNowMs()
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (UInt64)ts.tv_sec * 1000 + (UInt64)ts.tv_nsec / 1000000;
+}
+
 static int WriteAll(int fd, const Byte *data, size_t size)
 {
   size_t offset = 0;
@@ -331,16 +349,19 @@ class WfmOutStream Z7_final: public ISequentialOutStream, public CMyUnknownImp
   bool _hasMTime;
   CFiTime _mTime;
   const WfmEngineCallbacks *_callbacks;
+  bool _reopen;
+  UInt64 _reopenMs;
 public:
   WfmOutStream(int fd, int parentFd, const char *tempName,
       const char *finalName, const WfmEngineCallbacks *callbacks,
-      bool buffered):
+      bool buffered, bool reopen):
       _fd(fd), _parentFd(parentFd), _committed(false),
       _noSpace(false), _writeError(false),
       _buffer(buffered ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
       _writeBuffer(_buffer ? (Byte *)malloc(kWfmWriteBufferSize) : NULL),
       _bufferSize(0), _pendingSize(0), _pending(false), _writing(false),
-      _stop(false), _async(false), _hasMTime(false), _callbacks(callbacks)
+      _stop(false), _async(false), _hasMTime(false), _callbacks(callbacks),
+      _reopen(reopen), _reopenMs(WfmNowMs())
   {
     snprintf(_tempName, sizeof(_tempName), "%s", tempName);
     snprintf(_finalName, sizeof(_finalName), "%s", finalName);
@@ -407,6 +428,23 @@ public:
     return result;
   }
 private:
+  // Only one thread writes at a time: the writer thread when _async is set,
+  // otherwise the caller of Write.
+  int WriteData(const Byte *data, size_t size)
+  {
+    const int error = WriteAll(_fd, data, size);
+    if (!error && _reopen)
+    {
+      const UInt64 now = WfmNowMs();
+      if (now - _reopenMs >= kWfmReopenIntervalMs)
+      {
+        _reopenMs = now;
+        const int fd = openat(_parentFd, _tempName, O_RDONLY | O_NOFOLLOW);
+        if (fd >= 0) close(fd);
+      }
+    }
+    return error;
+  }
   static void *WriterMain(void *context)
   {
     WfmOutStream *self = (WfmOutStream *)context;
@@ -426,7 +464,7 @@ private:
       _pending = false;
       _writing = true;
       pthread_mutex_unlock(&_writeMutex);
-      const int error = WriteAll(_fd, data, size);
+      const int error = WriteData(data, size);
       pthread_mutex_lock(&_writeMutex);
       _writing = false;
       if (error)
@@ -484,7 +522,7 @@ private:
       pthread_mutex_unlock(&_writeMutex);
       return true;
     }
-    const int error = WriteAll(_fd, _buffer, _bufferSize);
+    const int error = WriteData(_buffer, _bufferSize);
     if (error)
     {
       _writeError = true;
@@ -497,8 +535,8 @@ private:
 };
 
 static WfmOutStream *CreateOutputStreamAt(int rootFd, const AString &member,
-    bool overwrite, bool buffered, const WfmEngineCallbacks *callbacks,
-    bool *conflict, bool *unsafe)
+    bool overwrite, bool buffered, bool reopen,
+    const WfmEngineCallbacks *callbacks, bool *conflict, bool *unsafe)
 {
   static volatile unsigned long counter;
   char name[256];
@@ -533,7 +571,7 @@ static WfmOutStream *CreateOutputStreamAt(int rootFd, const AString &member,
     close(parent);
     return NULL;
   }
-  return new WfmOutStream(fd, parent, temp, name, callbacks, buffered);
+  return new WfmOutStream(fd, parent, temp, name, callbacks, buffered, reopen);
 }
 
 Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
@@ -558,7 +596,7 @@ Z7_COM7F_IMF(WfmOutStream::Write(const void *data, UInt32 size,
     if (processedSize) *processedSize = accepted;
     return S_OK;
   }
-  const int error = WriteAll(_fd, (const Byte *)data, size);
+  const int error = WriteData((const Byte *)data, size);
   if (error)
   {
     if (error == ENOSPC || error == EDQUOT) _noSpace = true;
@@ -708,6 +746,7 @@ class WfmExtractCallback Z7_final:
   CRecordVector<CFiTime> _directoryTimes;
   UInt64 _progressDone;
   UInt64 _progressTotal;
+  bool _reopenOutput;
 public:
   UString Password;
   bool PasswordRequested;
@@ -718,12 +757,12 @@ public:
   Int32 OperationResult;
   WfmExtractCallback(IInArchive *archive, const char *source,
       int rootFd, bool overwrite, UInt64 packSize,
-      const WfmEngineCallbacks *callbacks):
+      const WfmEngineCallbacks *callbacks, bool reopenOutput):
       _archive(archive), _streamSpec(NULL),
       _rootFd(openat(rootFd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)),
       _callbacks(callbacks), _overwrite(overwrite), _spaceChecked(false),
       _defaultName(strrchr(source, '/') ? strrchr(source, '/') + 1 : source),
-      _progressDone(0), _progressTotal(packSize),
+      _progressDone(0), _progressTotal(packSize), _reopenOutput(reopenOutput),
       PasswordRequested(false), UnsafePath(false), OverwriteRequired(false),
       NoSpace(false), IoError(false),
       OperationResult(NArchive::NExtract::NOperationResult::kOK)
@@ -869,8 +908,8 @@ Z7_COM7F_IMF(WfmExtractCallback::GetStream(UInt32 index,
   bool unsafe = false;
   WfmOutStream *streamSpec = CreateOutputStreamAt(_rootFd, normalized,
       _overwrite, WfmUseOutputPipeline(sizeProp.vt == VT_UI8,
-      sizeProp.vt == VT_UI8 ? sizeProp.uhVal.QuadPart : 0), _callbacks,
-      &OverwriteRequired, &unsafe);
+      sizeProp.vt == VT_UI8 ? sizeProp.uhVal.QuadPart : 0), _reopenOutput,
+      _callbacks, &OverwriteRequired, &unsafe);
   if (!streamSpec)
   {
     if (unsafe) return S_OK;
@@ -1181,7 +1220,8 @@ int WfmEngineExtract(const char *source, const char *destination,
     AString logicalSource(source);
     if (split7z) logicalSource.DeleteFrom(logicalSource.Len() - 4);
     WfmExtractCallback *extractSpec = new WfmExtractCallback(archive,
-        logicalSource.Ptr(), rootFd.Get(), overwrite, packSize, extractCallbacks);
+        logicalSource.Ptr(), rootFd.Get(), overwrite, packSize, extractCallbacks,
+        WfmReopenWhileWriting(destination));
     CMyComPtr<IArchiveExtractCallback> extractCallback = extractSpec;
     extractSpec->Password = passwordU;
     AString conflicts;
